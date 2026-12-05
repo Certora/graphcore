@@ -226,14 +226,16 @@ def _stitch_sync_impl(
     def impl(
         state: IN
     ) -> OUT:
+        # The pure function yields a request each time it needs the model, and returns the
+        # node's output.
         thunk = pure(state)
         d = next(thunk)
-        res = llm_impl(d)
-        try:
-            thunk.send(res)
-            assert False, "did not terminate"
-        except StopIteration as e:
-            return e.value
+        while True:
+            res = llm_impl(d)
+            try:
+                d = thunk.send(res)
+            except StopIteration as e:
+                return e.value
     return impl
 
 def _stitch_async_impl(
@@ -245,12 +247,12 @@ def _stitch_async_impl(
     ) -> OUT:
         thunk = pure(state)
         d = next(thunk)
-        res = await llm_impl(d)
-        try:
-            thunk.send(res)
-            assert False, "did not terminate"
-        except StopIteration as e:
-            return e.value
+        while True:
+            res = await llm_impl(d)
+            try:
+                d = thunk.send(res)
+            except StopIteration as e:
+                return e.value
     return impl
 
 type MonitorReturn = tuple[list[AnyMessage] | None, dict[str, Any] | None]
@@ -329,8 +331,23 @@ def _get_summarizer_pure(
         assert messages, "summarizer invoked with empty message history"
 
         try:
-            msg = yield(messages + [HumanMessage(content=summary_prompt, display_tag="summarization")])
+            # The summarizer calls the agent's own model, with its tools, so the request is the
+            # agent's next turn plus one message. Anthropic accepts the signed thinking blocks in
+            # the history only with the tools they were created with, and the prompt cache hits.
+            request = messages + [HumanMessage(content=summary_prompt, display_tag="summarization")]
+            msg = yield request
             assert isinstance(msg, AIMessage)
+            if not msg.text and msg.tool_calls:
+                # The model answered with a tool call. Refuse each call and ask once more.
+                msg = yield request + [msg] + [
+                    ToolMessage(
+                        tool_call_id=call["id"],
+                        content="No tool runs now. Answer with the summary as text.",
+                        status="error",
+                    )
+                    for call in msg.tool_calls
+                ]
+                assert isinstance(msg, AIMessage)
             summary = msg.text
             resume_message = config.get_resume_prompt(state, summary)
             config.on_summary(state, summary, resume_message)
@@ -894,16 +911,6 @@ def build_async_workflow(
     )
 
 
-def _summary_llm(unbound_llm: BaseChatModel, tool_schemas: list[BaseTool | dict]) -> LLM:
-    """The model the summarizer calls. The summary request resends the conversation, thinking
-    blocks included, and Anthropic rejects a signed thinking block when the request's tools list
-    differs from the one the block was created with. So an Anthropic model gets the agent's own
-    tools, with ``tool_choice`` none so that it answers with the summary text."""
-    if isinstance(unbound_llm, ChatAnthropic):
-        return unbound_llm.bind_tools(tool_schemas, tool_choice={"type": "none"})
-    return unbound_llm
-
-
 def _build_workflow(
     state_class: Type[StateT],
     input_type: Type[InputState],
@@ -1032,7 +1039,7 @@ def _build_workflow(
                 return "tool_result"
 
         summarizer = summary_fact(
-            _summary_llm(unbound_llm, tool_schemas), sys_prompt, initial_prompt, state_class,
+            llm, sys_prompt, initial_prompt, state_class,
             summarization.config
         )
         builder.add_node(SUMMARIZE_NODE, summarizer)
