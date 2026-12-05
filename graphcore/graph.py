@@ -894,6 +894,16 @@ def build_async_workflow(
     )
 
 
+def _summary_llm(unbound_llm: BaseChatModel, tool_schemas: list[BaseTool | dict]) -> LLM:
+    """The model the summarizer calls. The summary request resends the conversation, thinking
+    blocks included, and Anthropic rejects a signed thinking block when the request's tools list
+    differs from the one the block was created with. So an Anthropic model gets the agent's own
+    tools, with ``tool_choice`` none so that it answers with the summary text."""
+    if isinstance(unbound_llm, ChatAnthropic):
+        return unbound_llm.bind_tools(tool_schemas, tool_choice={"type": "none"})
+    return unbound_llm
+
+
 def _build_workflow(
     state_class: Type[StateT],
     input_type: Type[InputState],
@@ -1022,7 +1032,8 @@ def _build_workflow(
                 return "tool_result"
 
         summarizer = summary_fact(
-            unbound_llm, sys_prompt, initial_prompt, state_class, summarization.config
+            _summary_llm(unbound_llm, tool_schemas), sys_prompt, initial_prompt, state_class,
+            summarization.config
         )
         builder.add_node(SUMMARIZE_NODE, summarizer)
         builder.add_edge(SUMMARIZE_NODE, TOOL_RESULT_NODE)
