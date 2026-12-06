@@ -226,14 +226,16 @@ def _stitch_sync_impl(
     def impl(
         state: IN
     ) -> OUT:
+        # The pure function yields a request each time it needs the model, and returns the
+        # node's output.
         thunk = pure(state)
         d = next(thunk)
-        res = llm_impl(d)
-        try:
-            thunk.send(res)
-            assert False, "did not terminate"
-        except StopIteration as e:
-            return e.value
+        while True:
+            res = llm_impl(d)
+            try:
+                d = thunk.send(res)
+            except StopIteration as e:
+                return e.value
     return impl
 
 def _stitch_async_impl(
@@ -245,12 +247,12 @@ def _stitch_async_impl(
     ) -> OUT:
         thunk = pure(state)
         d = next(thunk)
-        res = await llm_impl(d)
-        try:
-            thunk.send(res)
-            assert False, "did not terminate"
-        except StopIteration as e:
-            return e.value
+        while True:
+            res = await llm_impl(d)
+            try:
+                d = thunk.send(res)
+            except StopIteration as e:
+                return e.value
     return impl
 
 type MonitorReturn = tuple[list[AnyMessage] | None, dict[str, Any] | None]
@@ -329,8 +331,27 @@ def _get_summarizer_pure(
         assert messages, "summarizer invoked with empty message history"
 
         try:
-            msg = yield(messages + [HumanMessage(content=summary_prompt, display_tag="summarization")])
+            # The summarizer calls the agent's own model, with its tools, so the request is the
+            # agent's next turn plus one message. Anthropic accepts the signed thinking blocks in
+            # the history only with the tools they were created with, and the prompt cache hits.
+            request = messages + [HumanMessage(content=summary_prompt, display_tag="summarization")]
+            msg = yield request
             assert isinstance(msg, AIMessage)
+            if msg.tool_calls:
+                # The model answered with a tool call. Refuse each call and ask once more.
+                msg = yield request + [msg] + [
+                    ToolMessage(
+                        tool_call_id=call["id"],
+                        content="No tool runs now. Answer with the summary as text.",
+                        status="error",
+                    )
+                    for call in msg.tool_calls
+                ]
+                assert isinstance(msg, AIMessage)
+            if msg.tool_calls or not msg.text.strip():
+                # Without a summary, removing the history would lose the work. Keep it.
+                logger.warning("The summary reply has no summary text; the history is kept.")
+                return {}
             summary = msg.text
             resume_message = config.get_resume_prompt(state, summary)
             config.on_summary(state, summary, resume_message)
@@ -1022,7 +1043,8 @@ def _build_workflow(
                 return "tool_result"
 
         summarizer = summary_fact(
-            unbound_llm, sys_prompt, initial_prompt, state_class, summarization.config
+            llm, sys_prompt, initial_prompt, state_class,
+            summarization.config
         )
         builder.add_node(SUMMARIZE_NODE, summarizer)
         builder.add_edge(SUMMARIZE_NODE, TOOL_RESULT_NODE)
