@@ -1,5 +1,7 @@
 from collections.abc import Callable, Sequence
 
+import pytest
+
 from langchain_anthropic import ChatAnthropic
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.base import LanguageModelInput
@@ -18,6 +20,7 @@ from graphcore.graph import (
     FlowInput,
     MessagePayloadType,
     _build_workflow,
+    get_async_summarizer,
     get_summarizer,
     initial_node,
     tool_result_generator,
@@ -92,23 +95,27 @@ def test_summarizer_calls_the_agent_model():
         assert summary is bound
 
 
-def test_summarizer_refuses_a_tool_call_and_asks_again():
-    # With its tools bound, the model can answer the summary request with a tool call. The
-    # summarizer then refuses the call and asks again in the same conversation.
-    call = {"name": "read_file", "args": {"path": "a.sol"}, "id": "call-2", "type": "tool_call"}
-    llm = _RecordingChatModel(
-        responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="the summary")],
-        requests=[],
-    )
-    history: list[AnyMessage] = [
-        SystemMessage(content="system"),
-        HumanMessage(content="start"),
-        AIMessage(content="", tool_calls=[{**call, "id": "call-1"}]),
-        ToolMessage(content="contract A", tool_call_id="call-1"),
-    ]
-    node = get_summarizer(llm.bind_tools([read_file]), "system", "start", MessagesState, SummaryConfig())
+_CALL = {"name": "read_file", "args": {"path": "a.sol"}, "id": "call-2", "type": "tool_call"}
 
-    out = node(MessagesState(messages=history))
+_HISTORY: list[AnyMessage] = [
+    SystemMessage(content="system"),
+    HumanMessage(content="start"),
+    AIMessage(content="", tool_calls=[{**_CALL, "id": "call-1"}]),
+    ToolMessage(content="contract A", tool_call_id="call-1"),
+]
+
+
+def _summarize(first_reply: AIMessage, second_reply: AIMessage) -> tuple[dict[str, list[BaseMessage]], _RecordingChatModel]:
+    llm = _RecordingChatModel(responses=[first_reply, second_reply], requests=[])
+    node = get_summarizer(llm.bind_tools([read_file]), "system", "start", MessagesState, SummaryConfig())
+    return node(MessagesState(messages=list(_HISTORY))), llm
+
+
+@pytest.mark.parametrize("text", ["", "Let me read a.sol first."])
+def test_summarizer_refuses_a_tool_call_and_asks_again(text: str):
+    # With its tools bound, the model can answer the summary request with a tool call, with or
+    # without text. The summarizer then refuses the call and asks again in the same conversation.
+    out, llm = _summarize(AIMessage(content=text, tool_calls=[_CALL]), AIMessage(content="the summary"))
 
     resume = out["messages"][-1]
     assert isinstance(resume, HumanMessage) and "the summary" in resume.text
@@ -117,3 +124,27 @@ def test_summarizer_refuses_a_tool_call_and_asks_again():
     assert retry[:len(llm.requests[0])] == llm.requests[0]
     refusal = retry[-1]
     assert isinstance(refusal, ToolMessage) and refusal.tool_call_id == "call-2"
+
+
+@pytest.mark.parametrize("second_reply", [
+    AIMessage(content="", tool_calls=[{**_CALL, "id": "call-3"}]),
+    AIMessage(content="\n"),
+])
+def test_summarizer_keeps_the_history_without_a_summary(second_reply: AIMessage):
+    # A second reply with a tool call or with no text gives no summary, so the node changes nothing.
+    out, _ = _summarize(AIMessage(content="", tool_calls=[_CALL]), second_reply)
+    assert out == {}
+
+
+@pytest.mark.asyncio
+async def test_async_summarizer_refuses_a_tool_call_and_asks_again():
+    llm = _RecordingChatModel(
+        responses=[AIMessage(content="", tool_calls=[_CALL]), AIMessage(content="the summary")], requests=[],
+    )
+    node = get_async_summarizer(llm.bind_tools([read_file]), "system", "start", MessagesState, SummaryConfig())
+
+    out = await node(MessagesState(messages=list(_HISTORY)))
+
+    resume = out["messages"][-1]
+    assert isinstance(resume, HumanMessage) and "the summary" in resume.text
+    assert len(llm.requests) == 2

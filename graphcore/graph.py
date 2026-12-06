@@ -337,7 +337,7 @@ def _get_summarizer_pure(
             request = messages + [HumanMessage(content=summary_prompt, display_tag="summarization")]
             msg = yield request
             assert isinstance(msg, AIMessage)
-            if not msg.text and msg.tool_calls:
+            if msg.tool_calls:
                 # The model answered with a tool call. Refuse each call and ask once more.
                 msg = yield request + [msg] + [
                     ToolMessage(
@@ -348,6 +348,10 @@ def _get_summarizer_pure(
                     for call in msg.tool_calls
                 ]
                 assert isinstance(msg, AIMessage)
+            if msg.tool_calls or not msg.text.strip():
+                # Without a summary, removing the history would lose the work. Keep it.
+                logger.warning("The summary reply has no summary text; the history is kept.")
+                return {}
             summary = msg.text
             resume_message = config.get_resume_prompt(state, summary)
             config.on_summary(state, summary, resume_message)
