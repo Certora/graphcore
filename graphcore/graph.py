@@ -348,7 +348,7 @@ def _get_summarizer_pure(
                 msg = yield request + [msg] + [
                     ToolMessage(
                         tool_call_id=call["id"],
-                        content="No tool runs now. Answer with the summary as text.",
+                        content=_NO_TOOL_CALLS_NOTE,
                         status="error",
                     )
                     for call in msg.tool_calls
