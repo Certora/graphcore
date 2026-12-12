@@ -16,6 +16,7 @@ from pydantic import SecretStr
 
 from graphcore.graph import (
     LLM,
+    _NO_TOOL_CALLS_NOTE,
     ChatNodeFunction,
     FlowInput,
     MessagePayloadType,
@@ -148,3 +149,23 @@ async def test_async_summarizer_refuses_a_tool_call_and_asks_again():
     resume = out["messages"][-1]
     assert isinstance(resume, HumanMessage) and "the summary" in resume.text
     assert len(llm.requests) == 2
+
+
+class _CustomSummaryConfig(SummaryConfig[MessagesState]):
+    def get_summarization_prompt(self, state: MessagesState) -> str:
+        return "Summarize your custom state."
+
+
+@pytest.mark.parametrize("config", [SummaryConfig(), _CustomSummaryConfig()])
+def test_summarizer_prompt_tells_model_not_to_call_tools(config: SummaryConfig[MessagesState]):
+    # The first summary request tells the model not to call tools, for both the default config
+    # and subclasses that override get_summarization_prompt.
+    llm = _RecordingChatModel(responses=[AIMessage(content="the summary")], requests=[])
+    node = get_summarizer(llm.bind_tools([read_file]), "system", "start", MessagesState, config)
+
+    node(MessagesState(messages=list(_HISTORY)))
+
+    prompt_msg = llm.requests[0][-1]
+    assert isinstance(prompt_msg, HumanMessage)
+    assert config.get_summarization_prompt(MessagesState(messages=list(_HISTORY))).rstrip() in prompt_msg.text
+    assert _NO_TOOL_CALLS_NOTE in prompt_msg.text

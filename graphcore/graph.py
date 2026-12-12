@@ -315,6 +315,12 @@ class _ResultFact(Protocol):
     ) -> AnyChatNodeFunction[StateT]:
         ...
 
+_NO_TOOL_CALLS_NOTE = (
+    "Do not call any tools; tool calls are not executed during summarization. "
+    "Answer with the summary as text."
+)
+
+
 def _get_summarizer_pure(
     system_prompt: MessagePayloadType,
     initial_prompt: MessagePayloadType,
@@ -325,7 +331,7 @@ def _get_summarizer_pure(
         config = context
         assert config is not None
 
-        summary_prompt = config.get_summarization_prompt(state)
+        summary_prompt = f"{config.get_summarization_prompt(state).rstrip()}\n\n{_NO_TOOL_CALLS_NOTE}"
 
         messages = state["messages"].copy()
         assert messages, "summarizer invoked with empty message history"
@@ -342,7 +348,7 @@ def _get_summarizer_pure(
                 msg = yield request + [msg] + [
                     ToolMessage(
                         tool_call_id=call["id"],
-                        content="No tool runs now. Answer with the summary as text.",
+                        content=_NO_TOOL_CALLS_NOTE,
                         status="error",
                     )
                     for call in msg.tool_calls
